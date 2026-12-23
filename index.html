@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="tr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPS rota oyunu</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+html,body{margin:0;height:100%}body{display:flex;flex-direction:column;font:15px system-ui,sans-serif}
+#map{flex:1}#bar{padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
+button{font:inherit;padding:10px 14px;margin:4px 4px 0 0}
+</style>
+<div id="map"></div>
+<div id="bar">
+<div id="info">Konumu açmak için "Başlat"a bas.</div>
+<button id="go">Başlat</button><button id="me">Beni ortala</button><button id="clr">Noktaları sil</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const RADIUS = 15;      // noktayı almak için mesafe (m)
+const MAX_ERR = 25;     // GPS hatası bundan büyükse nokta sayılmaz (m)
+const info = document.getElementById('info');
+const map = L.map('map').setView([36.8969, 30.7133], 14); // Antalya
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {maxZoom: 19, attribution: '&copy; OpenStreetMap'}).addTo(map);
+
+let points = [], me = null, circle = null, pos = null, watch = null, t0 = null;
+
+map.on('click', e => {
+  const marker = L.circle(e.latlng, {radius: RADIUS, color: '#c85a00'}).addTo(map);
+  points.push({marker, done: false});
+  show();
+});
+
+function show(err) {
+  const done = points.filter(p => p.done).length;
+  let text = `Alınan: ${done}/${points.length}`;
+  if (pos) {
+    const left = points.filter(p => !p.done).map(p => map.distance(pos, p.marker.getLatLng()));
+    if (left.length) text += ` · En yakın: ${Math.round(Math.min(...left))} m`;
+  }
+  if (err !== undefined) text += ` · GPS hatası: ±${Math.round(err)} m`;
+  if (t0) text += ` · Süre: ${Math.round((Date.now() - t0) / 1000)} sn`;
+  if (points.length && done === points.length) text = 'Bitti! ' + text;
+  info.textContent = text;
+}
+
+function onPosition(p) {
+  const {latitude, longitude, accuracy} = p.coords;
+  pos = L.latLng(latitude, longitude);
+  if (!me) {
+    me = L.circleMarker(pos, {radius: 8, color: '#1366c9', fillOpacity: 1}).addTo(map);
+    circle = L.circle(pos, {radius: accuracy, weight: 1}).addTo(map);
+    map.setView(pos, 18);
+  }
+  me.setLatLng(pos);
+  circle.setLatLng(pos).setRadius(accuracy);
+  if (accuracy <= MAX_ERR) {
+    for (const pt of points) {
+      if (!pt.done && map.distance(pos, pt.marker.getLatLng()) <= RADIUS) {
+        pt.done = true;
+        pt.marker.setStyle({color: '#2a8a3a'});
+      }
+    }
+  }
+  show(accuracy);
+}
+
+document.getElementById('go').onclick = async () => {
+  if (!navigator.geolocation) { info.textContent = 'Bu tarayıcı konum desteklemiyor.'; return; }
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  t0 = Date.now();
+  info.textContent = 'Konum bekleniyor…';
+  watch = navigator.geolocation.watchPosition(onPosition,
+    e => info.textContent = 'Konum alınamadı: ' + e.message,
+    {enableHighAccuracy: true, maximumAge: 1000, timeout: 20000});
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+};
+document.getElementById('me').onclick = () => { if (pos) map.setView(pos, 18); };
+document.getElementById('clr').onclick = () => {
+  points.forEach(p => p.marker.remove());
+  points = []; t0 = null; show();
+};
+</script>
+</html>
