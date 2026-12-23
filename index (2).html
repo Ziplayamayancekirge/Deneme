@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="tr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>M-Oriantiring</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+html,body{margin:0;height:100%}body{display:flex;flex-direction:column;font:15px system-ui,sans-serif}
+#map{flex:1}#bar{padding:8px 12px calc(8px + env(safe-area-inset-bottom))}
+button{font:inherit;padding:10px 14px;margin:4px 4px 0 0}
+#clock{font-size:28px;font-variant-numeric:tabular-nums}
+#log,#mine,#list{max-height:18vh;overflow:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:left;padding:2px 6px 2px 0}
+#tabs{display:flex}#tabs button{flex:1;margin:0;border:0;padding:12px}#tabs button[aria-pressed=true]{background:#18231f;color:#fff}
+</style>
+<div id="tabs"><button id="tabUser" aria-pressed="true">Katılımcı</button><button id="tabAdmin" aria-pressed="false">Yönetici</button></div>
+<div id="map"></div>
+<div id="bar">
+<div id="info"></div>
+<div id="admin" hidden>
+<label>Parkur tipi <select id="mode"><option value="free">serbest (istenen sırayla)</option><option value="seq">sıralı (1, 2, 3…)</option></select></label><br>
+<button id="meA">Konumum</button><button id="undo">Son noktayı sil</button><button id="clr">Tümünü sil</button><button id="share">Parkur linkini paylaş</button><button id="results">Sonuçları getir</button>
+<div id="list"></div>
+</div>
+<div id="user">
+<div id="clock">00:00.0</div>
+<div id="rinfo"></div>
+<label>Rakip <select id="speed"><option value="5">yürüyor (5 km/s)</option><option value="9">koşuyor (9 km/s)</option></select></label>
+<label>Karar <select id="brain"><option value="plan">planlar</option><option value="greedy">en yakına gider</option></select></label><br>
+<button id="me">Konumum</button><button id="go">Başlat</button><button id="stop">Durdur</button><button id="pdf" hidden>PDF raporu</button>
+<div id="best"></div><div id="sent"></div>
+<div id="log"></div>
+<div id="mine"></div>
+<small>Koşu sonucun (ad, süreler) yöneticinin listesine gönderilir.</small>
+</div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+const SHEET_URL = '';   // Google Apps Script web uygulaması adresi (/exec ile biten)
+const RADIUS = 10;      // noktayı almak için mesafe (m)
+const MAX_ERR = 15;     // GPS hatası bundan büyükse nokta sayılmaz (m)
+const info = document.getElementById('info');
+const map = L.map('map').setView([36.8969, 30.7133], 14); // Antalya
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {maxZoom: 19, attribution: '&copy; OpenStreetMap'}).addTo(map);
+
+const LIMIT = 30;
+let target = null;   // bu tur kaç nokta konacak
+function askCount() {
+  const answer = prompt(`Kaç nokta belirlemek istiyorsun? (1-${LIMIT})`, '5');
+  if (answer === null) return false;
+  const n = Number(answer);
+  if (!Number.isInteger(n) || n < 1 || n > LIMIT) { alert(`1 ile ${LIMIT} arasında tam sayı yaz.`); return false; }
+  target = n;
+  return true;
+}
+let points = [], me = null, circle = null, pos = null, watch = null, t0 = null;
+let running = false, clockTimer = null, splits = {Sen: [], Rakip: []};
+
+function addPoint(latlng) {
+  const marker = L.circle(latlng, {radius: RADIUS, color: '#c85a00'}).addTo(map);
+  marker.bindTooltip(String(points.length + 1), {permanent: true, direction: 'center'});
+  points.push({marker, done: false});
+}
+map.on('click', e => {
+  if (tab !== 'admin' || running) return;
+  if (target === null && !askCount()) return;
+  if (points.length >= target) { info.textContent = `${target} nokta tamam. Yeni sayı için "Tümünü sil".`; return; }
+  stopRace();
+  reset();
+  addPoint(e.latlng);
+  saveCourse();
+  show();
+  info.textContent = `Konan nokta: ${points.length}/${target}`;
+});
+
+const ROUTER = 'https://routing.openstreetmap.de/routed-foot/';
+const rinfo = document.getElementById('rinfo');
+let race = null, raceNo = 0;
+const lonlat = list => list.map(c => c.lng.toFixed(6) + ',' + c.lat.toFixed(6)).join(';');
+async function ask(url) {
+  const res = await fetch(url);
+  const data = await res.json();
+  if (data.code !== 'Ok') throw new Error(data.message || data.code);
+  return data;
+}
+// d[i][j]: yürüme mesafesi, 0 = başlangıç
+function chooseOrder(d, brain) {
+  const ids = d.slice(1).map((_, i) => i + 1);
+  if (brain === 'greedy') {
+    const order = []; let at = 0;
+    while (ids.length) {
+      ids.sort((a, b) => d[at][a] - d[at][b]);
+      at = ids.shift(); order.push(at);
+    }
+    return order;
+  }
+  if (ids.length > 8) {   // tüm sıraları denemek çok uzun sürer: en yakın + iyileştirme
+    let order = chooseOrder(d, 'greedy');
+    const len = o => o.reduce((sum, j, i) => sum + d[i ? o[i - 1] : 0][j], 0);
+    for (let better = true; better;) {
+      better = false;
+      for (let i = 0; i < order.length - 1; i++) for (let j = i + 1; j < order.length; j++) {
+        const next = [...order.slice(0, i), ...order.slice(i, j + 1).reverse(), ...order.slice(j + 1)];
+        if (len(next) < len(order) - 0.01) { order = next; better = true; }
+      }
+    }
+    return order;
+  }
+  let best = Infinity, result = [];
+  (function go(at, left, len, order) {
+    if (len >= best) return;
+    if (!left.length) { best = len; result = order; return; }
+    left.forEach(j => go(j, left.filter(k => k !== j), len + d[at][j], [...order, j]));
+  })(0, ids, 0, []);
+  return result;
+}
+function stopRace() {
+  raceNo++;
+  if (race) { race.line.remove(); race.dot.remove(); race = null; }
+  rinfo.textContent = '';
+}
+function tick() {
+  const sec = (Date.now() - t0) / 1000;
+  const walked = Math.min(sec * race.speed, race.total);
+  let i = 1;
+  while (i < race.path.length - 1 && race.cum[i] < walked) i++;
+  const a = race.path[i - 1], b = race.path[i], seg = race.cum[i] - race.cum[i - 1];
+  const f = seg ? Math.min(1, Math.max(0, (walked - race.cum[i - 1]) / seg)) : 1;
+  race.dot.setLatLng([a.lat + (b.lat - a.lat) * f, a.lng + (b.lng - a.lng) * f]);
+  while (splits.Rakip.length < race.marks.length && race.marks[splits.Rakip.length] <= walked + 1) {
+    const k = splits.Rakip.length;
+    record('Rakip', race.order[k], race.marks[k] / race.speed);
+  }
+  rinfo.textContent = `Rakip: ${splits.Rakip.length}/${race.marks.length}`;
+}
+async function startRival() {
+  const mine = raceNo, start = pos;
+  const all = [start, ...points.map(p => p.marker.getLatLng())];
+  const speed = document.getElementById('speed').value / 3.6;
+  const brain = document.getElementById('brain').value;
+  rinfo.textContent = 'Rakip rotasını hesaplıyor…';
+  try {
+    const table = await ask(`${ROUTER}table/v1/driving/${lonlat(all)}?annotations=distance`);
+    if (table.distances.some(row => row.includes(null))) throw new Error('Bir noktaya yol bulunamadı.');
+    const order = sequential() ? points.map((_, i) => i + 1) : chooseOrder(table.distances, brain);
+    const route = (await ask(`${ROUTER}route/v1/driving/${lonlat([start, ...order.map(i => all[i])])}?overview=full&geometries=geojson`)).routes[0];
+    if (mine !== raceNo) return;
+    const path = route.geometry.coordinates.map(c => L.latLng(c[1], c[0]));
+    const cum = [0];
+    for (let i = 1; i < path.length; i++) cum.push(cum[i - 1] + map.distance(path[i - 1], path[i]));
+    let sum = 0;
+    const marks = route.legs.map(l => sum += l.distance);
+    const scale = cum[cum.length - 1] / sum || 1;
+    race = {path, cum, speed, order, total: cum[cum.length - 1], marks: marks.map(m => m * scale),
+      line: L.polyline(path, {color: '#7a2fb8', opacity: .6}).addTo(map),
+      dot: L.circleMarker(path[0], {radius: 9, color: '#7a2fb8', fillOpacity: 1}).addTo(map)};
+  } catch (e) {
+    rinfo.textContent = 'Rota alınamadı: ' + e.message;
+  }
+};
+
+const fmt = sec => {
+  const d = Math.round(sec * 10);
+  return `${String(Math.floor(d / 600)).padStart(2, '0')}:${String(Math.floor(d / 10) % 60).padStart(2, '0')}.${d % 10}`;
+};
+function record(who, point, time) {
+  const list = splits[who], prev = list.length ? list[list.length - 1].time : 0;
+  list.push({point, time, diff: time - prev, dist: who === 'Sen' ? walkedM : null});
+  renderLog();
+  try { localStorage.setItem('sonKosu', JSON.stringify(splits)); } catch (e) {}
+}
+function renderLog() {
+  document.getElementById('log').innerHTML = Object.entries(splits).filter(([, l]) => l.length).map(([who, l]) =>
+    `<b>${who}</b><table><tr><th>Geçiş</th><th>Nokta</th><th>Süre</th><th>Fark</th></tr>` +
+    l.map((x, i) => `<tr><td>${i + 1}.</td><td>${x.point}</td><td>${fmt(x.time)}</td><td>+${fmt(x.diff)}</td></tr>`).join('') +
+    '</table>').join('');
+}
+function addTrack() {
+  if (!running) return;
+  const last = track[track.length - 1];
+  const moved = last ? map.distance(L.latLng(last[0], last[1]), pos) : 0;
+  if (last && moved < 3) return;   // GPS titremesi mesafeye eklenmesin
+  walkedM += moved;
+  track.push([+pos.lat.toFixed(6), +pos.lng.toFixed(6)]);
+  drawRoute(track);
+}
+function drawRoute(points_) {
+  if (routeLine) routeLine.remove();
+  routeLine = L.polyline(points_.map(c => L.latLng(c[0], c[1])), {color: '#1366c9', weight: 4}).addTo(map);
+}
+function collect() {
+  if (!running) return;
+  // aynı anda iki sıralı nokta içindeysen ikisi de sırayla alınır
+  points.forEach((pt, i) => {
+    if (sequential() && i !== splits.Sen.length) return;
+    if (!pt.done && map.distance(pos, pt.marker.getLatLng()) <= RADIUS) {
+      pt.done = true;
+      pt.marker.setStyle({color: '#2a8a3a'});
+      record('Sen', i + 1, (Date.now() - t0) / 1000);
+    }
+  });
+  if (points.every(p => p.done)) finish();
+}
+const stored = (key, empty) => { try { return JSON.parse(localStorage.getItem(key)) || empty; } catch (e) { return empty; } };
+let track = [], walkedM = 0, routeLine = null;
+let lastRun = null, tab = 'user', runner = '';
+const modeBox = document.getElementById('mode');
+const sequential = () => modeBox.value === 'seq';
+const coords = () => points.map(p => { const c = p.marker.getLatLng(); return [c.lat, c.lng]; });
+// aynı noktalar = aynı parkur
+const courseKey = () => {
+  const list = coords().map(c => c[0].toFixed(4) + ',' + c[1].toFixed(4));
+  return sequential() ? 'seq:' + list.join(';') : list.sort().join(';');
+};
+function saveRun() {
+  const history = stored('gecmis', []), key = courseKey();
+  const total = splits.Sen[splits.Sen.length - 1].time;
+  const before = history.filter(h => h.key === key && h.name === runner).map(h => h.total);
+  const previousBest = before.length ? Math.min(...before) : null;
+  lastRun = {key, name: runner, mode: sequential() ? 'Sıralı' : 'Serbest', date: new Date().toLocaleString('tr-TR'), total, previousBest, splits: splits.Sen.slice(),
+    track: track.slice(), dist: walkedM, course: coords()};
+  lastRun.id = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+  history.push(lastRun);
+  try { localStorage.setItem('gecmis', JSON.stringify(history.slice(-30))); } catch (e) {}
+  document.getElementById('best').textContent = previousBest === null ? 'Bu parkurda ilk kayıt.'
+    : total < previousBest ? `Yeni rekor! ${fmt(previousBest - total)} daha hızlı.`
+    : `En iyin: ${fmt(previousBest)} (bu tur +${fmt(total - previousBest)})`;
+  document.getElementById('pdf').hidden = false;
+  renderMine();
+  queueResult(lastRun);
+}
+const esc = v => String(v).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+function renderMine() {
+  const runs = stored('gecmis', []).slice().reverse(), box = document.getElementById('mine');
+  box.innerHTML = runs.length ? '<b>Koşularım</b><table>' + runs.map((h, i) =>
+    `<tr><td>${esc(h.name)}<br><small>${esc(h.date)}</small></td><td>${fmt(h.total)}</td><td><button data-r="${i}">Rota</button><button data-i="${i}">PDF</button></td></tr>`).join('') + '</table>' : '';
+  box.onclick = e => {
+    if (e.target.dataset.i !== undefined) makePdf(runs[e.target.dataset.i]);
+    const run = runs[e.target.dataset.r];
+    if (run && !running) {
+      if (!run.track || run.track.length < 2) { info.textContent = 'Bu koşuda rota kaydı yok.'; return; }
+      drawRoute(run.track);
+      map.fitBounds(routeLine.getBounds());
+    }
+  };
+}
+async function post(data) {
+  // düz metin gövde: Apps Script ön kontrol (preflight) isteğine cevap vermez
+  const res = await fetch(SHEET_URL, {method: 'POST', body: JSON.stringify(data)});
+  const answer = await res.json();
+  if (!answer.ok) throw new Error(answer.error || 'sunucu hatası');
+  return answer;
+}
+function queueResult(run) {
+  const queue = stored('kuyruk', []);
+  queue.push({id: run.id, name: run.name, date: run.date, mode: run.mode, total: run.total,
+    course: run.key, splits: run.splits.map(x => `${x.point}: ${fmt(x.time)} (+${fmt(x.diff)})`).join(' | ')});
+  try { localStorage.setItem('kuyruk', JSON.stringify(queue)); } catch (e) {}
+  sendQueue();
+}
+let sending = false;
+async function sendQueue() {
+  const box = document.getElementById('sent');
+  if (sending || !stored('kuyruk', []).length) return;
+  if (!SHEET_URL) { box.textContent = 'Sonuç listesi henüz kurulmadı; sonuç telefonda bekliyor.'; return; }
+  sending = true;
+  try {
+    let queue;
+    while ((queue = stored('kuyruk', [])).length) {
+      await post({action: 'add', run: queue[0]});
+      localStorage.setItem('kuyruk', JSON.stringify(stored('kuyruk', []).filter(x => x.id !== queue[0].id)));
+    }
+    box.textContent = 'Sonuç yöneticiye gönderildi.';
+  } catch (e) {
+    box.textContent = 'Sonuç gönderilemedi, bağlantı gelince yeniden denenecek.';
+  }
+  sending = false;
+}
+window.addEventListener('online', sendQueue);
+document.getElementById('results').onclick = async () => {
+  const box = document.getElementById('list');
+  if (!SHEET_URL) { box.textContent = 'Önce index.html içindeki SHEET_URL satırını doldur.'; return; }
+  const key = prompt('Yönetici şifresi?');
+  if (!key) return;
+  box.textContent = 'Yükleniyor…';
+  try {
+    const rows = (await post({action: 'list', key})).rows;
+    // aynı parkur birlikte, içinde hızlıdan yavaşa
+    rows.sort((a, b) => a.course.localeCompare(b.course) || a.total - b.total);
+    let last = null, no = 0, park = 0;
+    box.innerHTML = rows.length ? rows.map(x => {
+      let head = '';
+      if (x.course !== last) { last = x.course; no = 0; head = `<p><b>Parkur ${++park} (${esc(x.mode)})</b></p>`; }
+      return `${head}<div>${++no}. ${esc(x.name)} · ${fmt(Number(x.total))}<br><small>${esc(x.date)} · ${esc(x.splits)}</small></div>`;
+    }).join('') : 'Henüz sonuç yok.';
+  } catch (e) {
+    box.textContent = 'Liste alınamadı: ' + e.message;
+  }
+};
+// rapor tuvale çizilir: Türkçe harfler PDF'te bozulmaz
+// rota haritası: OpenStreetMap karoları + koşulan yol
+async function routeImage(run) {
+  const W = 1060, H = 1000, all = [...run.track, ...run.course];
+  const px = (c, z) => {
+    const size = 256 * 2 ** z, lat = c[0] * Math.PI / 180;
+    return [(c[1] + 180) / 360 * size, (1 - Math.log(Math.tan(lat) + 1 / Math.cos(lat)) / Math.PI) / 2 * size];
+  };
+  let z = 18, xs, ys;
+  for (; z > 1; z--) {
+    xs = all.map(c => px(c, z)[0]); ys = all.map(c => px(c, z)[1]);
+    if (Math.max(...xs) - Math.min(...xs) < W - 100 && Math.max(...ys) - Math.min(...ys) < H - 100) break;
+  }
+  const left = (Math.max(...xs) + Math.min(...xs) - W) / 2, top = (Math.max(...ys) + Math.min(...ys) - H) / 2;
+  const canvas = document.createElement('canvas'), g = canvas.getContext('2d');
+  canvas.width = W; canvas.height = H;
+  g.fillStyle = '#eee'; g.fillRect(0, 0, W, H);
+  const tiles = [];
+  for (let x = Math.floor(left / 256); x * 256 < left + W; x++)
+    for (let y = Math.floor(top / 256); y * 256 < top + H; y++)
+      tiles.push(new Promise(done => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => { g.drawImage(img, x * 256 - left, y * 256 - top); done(); };
+        img.onerror = done;
+        setTimeout(done, 6000);
+        img.src = `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+      }));
+  await Promise.all(tiles);
+  const at = c => [px(c, z)[0] - left, px(c, z)[1] - top];
+  g.strokeStyle = '#1366c9'; g.lineWidth = 6; g.lineJoin = 'round'; g.beginPath();
+  run.track.forEach((c, i) => i ? g.lineTo(...at(c)) : g.moveTo(...at(c)));
+  g.stroke();
+  const dot = (c, color, text) => {
+    const [x, y] = at(c);
+    g.fillStyle = color; g.beginPath(); g.arc(x, y, 18, 0, 7); g.fill();
+    g.fillStyle = '#fff'; g.font = 'bold 20px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, x, y);
+  };
+  dot(run.track[0], '#18231f', 'B');
+  run.course.forEach((c, i) => dot(c, '#c85a00', i + 1));
+  g.fillStyle = '#000'; g.font = '18px system-ui'; g.textAlign = 'right';
+  g.fillText('© OpenStreetMap', W - 8, H - 14);
+  return canvas;
+}
+async function makePdf(run) {
+  if (!window.jspdf) { alert('PDF kütüphanesi yüklenemedi. İnterneti kontrol edip sayfayı yenile.'); return; }
+  const doc = new window.jspdf.jsPDF(), canvas = document.createElement('canvas'), g = canvas.getContext('2d');
+  canvas.width = 1240; canvas.height = 1754;
+  let y, pages = 0;
+  const blank = () => { g.fillStyle = '#fff'; g.fillRect(0, 0, 1240, 1754); g.fillStyle = '#000'; y = 110; };
+  const flush = () => { if (pages++) doc.addPage(); doc.addImage(canvas.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, 210, 297); };
+  const line = (cells, size = 28, bold = false) => {
+    if (y > 1660) { flush(); blank(); }
+    g.font = `${bold ? 'bold ' : ''}${size}px system-ui, sans-serif`;
+    cells.forEach((text, i) => g.fillText(text, 90 + i * 270, y));
+    y += size * 1.7;
+  };
+  blank();
+  const history = stored('gecmis', []), same = history.filter(h => h.key === run.key && h.name === run.name);
+  const best = Math.min(...same.map(h => h.total));
+  line(['Parkur raporu'], 52, true);
+  line([`Katılımcı: ${run.name}`], 36, true);
+  line([`Tarih: ${run.date}`]);
+  line([`Parkur tipi: ${run.mode}`]);
+  line([`Toplam süre: ${fmt(run.total)}`], 36, true);
+  line([`Kişisel en iyi (bu parkur): ${fmt(best)}`]);
+  line([`Kontrol noktası sayısı: ${run.splits.length}`]);
+  if (run.dist > 0) {
+    line([`Koşulan mesafe: ${Math.round(run.dist)} m`]);
+    line([`Ortalama hız: ${(run.dist / run.total * 3.6).toFixed(1)} km/s`]);
+  }
+  y += 30;
+  line(['Kontrol noktaları arası süreler'], 34, true);
+  line(['Geçiş / Nokta', 'Süre', 'Ara süre', 'Ara mesafe, hız'], 28, true);
+  run.splits.forEach((x, i) => {
+    const leg = x.dist == null ? null : x.dist - (i ? run.splits[i - 1].dist : 0);
+    line([`${i + 1}. / nokta ${x.point}`, fmt(x.time), fmt(x.diff),
+      leg === null || !x.diff ? '-' : `${Math.round(leg)} m, ${(leg / x.diff * 3.6).toFixed(1)} km/s`]);
+  });
+  y += 30;
+  line(['Geçmiş performans (bu parkur)'], 34, true);
+  line(['Tarih', '', 'Toplam', 'En iyiye fark'], 28, true);
+  same.slice().reverse().forEach(h => line([h.date, '', fmt(h.total), '+' + fmt(h.total - best)]));
+  flush();
+  if (run.track && run.track.length > 1) {
+    blank();
+    line(['Koşulan rota'], 40, true);
+    line(['B: başlangıç, turuncu: kontrol noktaları, mavi: senin yolun'], 24);
+    g.drawImage(await routeImage(run), 90, y);
+    flush();
+  }
+  doc.save('parkur-raporu.pdf');
+}
+function finish() {
+  if (!running) return;
+  running = false;
+  saveRun();
+  const mine = splits.Sen;
+  if (mine.length === points.length) document.getElementById('clock').textContent = fmt(mine[mine.length - 1].time);
+}
+function beat() {
+  if (running) document.getElementById('clock').textContent = fmt((Date.now() - t0) / 1000);
+  if (race) tick();
+}
+
+function show(err) {
+  const done = points.filter(p => p.done).length;
+  let text = `Alınan: ${done}/${points.length}`;
+  if (pos) {
+    const open = points.filter(p => !p.done);
+    const left = (sequential() ? open.slice(0, 1) : open).map(p => map.distance(pos, p.marker.getLatLng()));
+    if (left.length) text += ` · ${sequential() ? 'Sıradaki' : 'En yakın'}: ${Math.round(Math.min(...left))} m`;
+  }
+  if (err !== undefined) text += ` · GPS hatası: ±${Math.round(err)} m`;
+  if (points.length && done === points.length) text = 'Bitti! ' + text;
+  info.textContent = text;
+}
+
+function onPosition(p) {
+  const {latitude, longitude, accuracy} = p.coords;
+  pos = L.latLng(latitude, longitude);
+  if (!me) {
+    me = L.circleMarker(pos, {radius: 8, color: '#1366c9', fillOpacity: 1}).addTo(map);
+    circle = L.circle(pos, {radius: accuracy, weight: 1}).addTo(map);
+    map.setView(pos, 18);
+  }
+  me.setLatLng(pos);
+  circle.setLatLng(pos).setRadius(accuracy);
+  if (accuracy <= MAX_ERR) { addTrack(); collect(); }
+  show(accuracy);
+}
+
+async function locate() {
+  if (!navigator.geolocation) { info.textContent = 'Bu tarayıcı konum desteklemiyor.'; return; }
+  if (watch !== null) return;
+  info.textContent = 'Konum bekleniyor…';
+  watch = navigator.geolocation.watchPosition(onPosition,
+    e => { info.textContent = 'Konum alınamadı: ' + e.message; navigator.geolocation.clearWatch(watch); watch = null; },
+    {enableHighAccuracy: true, maximumAge: 1000, timeout: 20000});
+  try { await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+function reset() {
+  running = false;
+  clearInterval(clockTimer);
+  stopRace();
+  splits = {Sen: [], Rakip: []};
+  renderLog();
+  track = []; walkedM = 0;
+  if (routeLine) { routeLine.remove(); routeLine = null; }
+  points.forEach(p => { p.done = false; p.marker.setStyle({color: '#c85a00'}); });
+  lastRun = null;
+  document.getElementById('pdf').hidden = true;
+  document.getElementById('best').textContent = '';
+}
+document.getElementById('me').onclick = () => { locate(); if (pos) map.setView(pos, 18); };
+document.getElementById('go').onclick = () => {
+  if (!pos) { locate(); info.textContent = 'Konum bekleniyor, gelince tekrar "Başlat"a bas.'; return; }
+  if (!points.length) { info.textContent = 'Parkur yok. Yönetici sekmesinden kur ya da parkur linkini aç.'; return; }
+  const name = (prompt('Adın ve soyadın?', stored('isim', '')) || '').trim().slice(0, 40);
+  if (!name) { info.textContent = 'Başlamak için isim yaz.'; return; }
+  runner = name;
+  try { localStorage.setItem('isim', JSON.stringify(name)); } catch (e) {}
+  reset();
+  t0 = Date.now();
+  running = true;
+  addTrack();
+  clockTimer = setInterval(beat, 100);
+  show();
+  startRival();
+};
+document.getElementById('stop').onclick = () => { running = false; clearInterval(clockTimer); };
+document.getElementById('pdf').onclick = () => makePdf(lastRun);
+function saveCourse() {
+  try { localStorage.setItem('parkur', JSON.stringify(coords())); localStorage.setItem('tip', JSON.stringify(modeBox.value)); } catch (e) {}
+}
+const valid = list => Array.isArray(list) && list.length <= LIMIT &&
+  list.every(c => Array.isArray(c) && c.length === 2 && c.every(Number.isFinite));
+function setCourse(course) {
+  reset();
+  points.forEach(p => p.marker.remove());
+  points = [];
+  course.forEach(c => addPoint(L.latLng(c[0], c[1])));
+  target = course.length || null;
+  if (course.length) map.setView(L.latLng(course[0][0], course[0][1]), 17);
+}
+function setTab(name) {
+  tab = name;
+  document.getElementById('admin').hidden = name !== 'admin';
+  document.getElementById('user').hidden = name !== 'user';
+  document.getElementById('tabAdmin').setAttribute('aria-pressed', name === 'admin');
+  document.getElementById('tabUser').setAttribute('aria-pressed', name === 'user');
+  info.textContent = name === 'admin' ? `Haritaya dokunarak kontrol noktası koy. Şu an: ${points.length}`
+    : points.length ? `Parkur hazır: ${points.length} nokta.` : 'Henüz parkur yok.';
+  map.invalidateSize?.();
+}
+document.getElementById('tabAdmin').onclick = () => setTab('admin');
+document.getElementById('tabUser').onclick = () => setTab('user');
+document.getElementById('meA').onclick = () => document.getElementById('me').onclick();
+document.getElementById('clr').onclick = () => {
+  if (running) { info.textContent = 'Koşu sürüyor, önce durdur.'; return; }
+  setCourse([]); saveCourse();
+  document.getElementById('clock').textContent = '00:00.0';
+  setTab('admin');
+  askCount();
+};
+document.getElementById('undo').onclick = () => {
+  if (running || !points.length) return;
+  reset();
+  points.pop().marker.remove();
+  saveCourse();
+  setTab('admin');
+};
+document.getElementById('share').onclick = async () => {
+  if (!points.length) { info.textContent = 'Önce nokta koy.'; return; }
+  const url = location.origin + location.pathname + '#p=' +
+    coords().map(c => c[0].toFixed(6) + ',' + c[1].toFixed(6)).join(';') + (sequential() ? '&s=1' : '');
+  try {
+    if (navigator.share) await navigator.share({title: 'M-Oriantiring parkuru', url});
+    else { await navigator.clipboard.writeText(url); info.textContent = 'Link kopyalandı.'; }
+  } catch (e) {
+    if (e.name !== 'AbortError') prompt('Linki kopyala:', url);
+  }
+};
+function loadCourse() {
+  let course = stored('parkur', []);
+  modeBox.value = stored('tip', 'free') === 'seq' ? 'seq' : 'free';
+  if (location.hash.startsWith('#p=')) {
+    const [list, flag] = location.hash.slice(3).split('&');
+    course = list.split(';').map(p => p.split(',').map(Number));
+    modeBox.value = flag === 's=1' ? 'seq' : 'free';
+  }
+  if (!valid(course)) course = [];
+  setCourse(course);
+  saveCourse();
+  setTab('user');
+  // link bir kez kullanılır; sonraki açılışta yöneticinin son hali geçerli
+  if (location.hash) history.replaceState(null, '', location.pathname);
+}
+modeBox.onchange = () => {
+  if (running) { modeBox.value = modeBox.value === 'seq' ? 'free' : 'seq'; info.textContent = 'Koşu sürüyor, önce durdur.'; return; }
+  reset();
+  saveCourse();
+};
+window.addEventListener('hashchange', () => { if (!running) loadCourse(); });
+loadCourse();
+renderMine();
+sendQueue();
+</script>
+</html>
